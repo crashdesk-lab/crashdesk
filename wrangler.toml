@@ -1,0 +1,50 @@
+name = "crashdesk-pilot"
+main = "worker/src/index.js"
+compatibility_date = "2026-12-01"
+
+[assets]
+directory = "./public"
+binding = "ASSETS"
+# Pages go through the Worker too, so they get the security headers.
+run_worker_first = true
+
+# Free pilot: keep both empty. After the pilot: public checkout links only (https://...), never secrets.
+[vars]
+POLAR_STARTER_URL = ""
+POLAR_PRO_URL = ""
+
+# One small object per sandbox run. Worker memory is not shared between requests in production.
+[[durable_objects.bindings]]
+name = "RUNS"
+class_name = "RunRoom"
+
+# One small object per IP, so the 60-second count holds across all Worker instances.
+# A WAF rate limiting rule should still sit in front: see DEPLOY-CHECKLIST.md, section 3.
+[[durable_objects.bindings]]
+name = "RATE_LIMITER"
+class_name = "RateBucket"
+
+# One object with anonymous aggregate counters (GET /api/stats). If it fails, requests still succeed.
+[[durable_objects.bindings]]
+name = "METRICS"
+class_name = "MetricsBook"
+
+# Private review queue (POST /api/submissions). Never holds IP addresses, headers, user agents or emails.
+# Apply the SQL migrations before the first deploy: npx wrangler d1 migrations apply crashdesk-submissions --remote
+[[d1_databases]]
+binding = "SUBMISSIONS_DB"
+database_name = "crashdesk-submissions"
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "migrations"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["RunRoom"]
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["RateBucket"]
+
+[[migrations]]
+tag = "v3"
+new_sqlite_classes = ["MetricsBook"]
