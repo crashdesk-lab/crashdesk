@@ -418,7 +418,8 @@ async function createRunRoute(request, env, record) {
   await sendToRun(env, runId, { op: "create", scenario_id: scenario.id, mode });
   await record("runs_created");
   return json(201, {
-    run_id: runId, mode, max_actions: MAX_ACTIONS, expires_in_seconds: RUN_TTL_MS / 1000, scenario: publicScenario(scenario),
+    run_id: runId, mode, max_actions: scenario.max_actions ?? MAX_ACTIONS,
+    expires_in_seconds: RUN_TTL_MS / 1000, scenario: publicScenario(scenario),
   });
 }
 
@@ -452,7 +453,7 @@ async function runRoute(request, env, runId, verb, record) {
 // A submission waits in D1 for a human reviewer. No route publishes it or returns the scenario again.
 // A row holds only the columns in INSERT_SUBMISSION: never an IP address, user agent, email or header.
 
-const PACK_HINTS = ["refunds", "billing", "injection", "shipping", "runaway", "other"];
+const PACK_HINTS = [...CATALOG_PACKS.map(({ id }) => id), "other"];
 // Allows an @ only as the first character, so an email address can never match.
 const AUTHOR_HANDLE = /^@?[A-Za-z0-9][A-Za-z0-9._-]{0,38}$/;
 const SUBMISSION_NOTE = "Stored privately in the review queue. Not published automatically. External payouts are not open yet.";

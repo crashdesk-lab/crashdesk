@@ -1,20 +1,26 @@
 #!/usr/bin/env node
-import { readFileSync, realpathSync } from "node:fs";
+import { closeSync, openSync, readFileSync, readSync, realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import {
-  BOTS, DISCLAIMERS, SCENARIOS, compareBots, formatCents, getScenario, runGuardedBot, runNaiveBot, validateSubmission,
+  ACTION_TYPES, BOTS, CATALOG_PACKS, CATALOG_SCENARIOS, DISCLAIMERS, applyAction, benchmarkCatalog,
+  compareBots, createRun, formatCents, getScenario,
+  gradeRun, runGuardedBot, runNaiveBot, validateSubmission,
 } from "../worker/src/engine.js";
 
 const USAGE = `CrashDesk CLI
 
-  node cli/crashdesk.mjs demo [--base-url URL]
+  node cli/crashdesk.mjs demo [--pack PACK | --base-url URL]
+  node cli/crashdesk.mjs benchmark
   node cli/crashdesk.mjs validate <scenario.json>
   node cli/crashdesk.mjs run --scenario ID --mode guarded|naive [--base-url URL]
+  node cli/crashdesk.mjs replay [trace.json]  (default: stdin)
 
+Local output: --format text|json|markdown (default: text)
 Without --base-url everything runs on the local engine.
 Exit codes: 0 pass, 1 fail, 2 usage or connection error.
-Scenarios: ${SCENARIOS.map((scenario) => scenario.id).join(", ")}`;
+Local packs: all, ${CATALOG_PACKS.map(({ id }) => id).join(", ")} (default: refunds)
+Scenarios: ${CATALOG_SCENARIOS.map(({ id }) => id).join(", ")}`;
 
 // Only messages of this class are printed. Those of fs and fetch can repeat a path or a URL with a password.
 class CliError extends Error {}
@@ -57,7 +63,9 @@ function readArgs(argv) {
       options: {
         "base-url": { type: "string" },
         scenario: { type: "string" },
+        pack: { type: "string" },
         mode: { type: "string" },
+        format: { type: "string" },
         help: { type: "boolean", short: "h" },
       },
     });
@@ -125,14 +133,15 @@ async function runRemote(call, scenarioId, mode) {
 }
 
 function printComparison({ naive, guarded }, print) {
-  const row = (name, a, b, c, d) => print(`${name.padEnd(22)} ${a.padEnd(5)} ${b.padStart(6)}   ${c.padEnd(5)} ${d.padStart(6)}`);
+  const width = naive.results.reduce((size, r) => Math.min(48, Math.max(size, r.scenario_id.length)), 22);
+  const row = (name, a, b, c, d) => print(`${name.padEnd(width)} ${a.padEnd(5)} ${b.padStart(6)}   ${c.padEnd(5)} ${d.padStart(6)}`);
   row("Scenario", "Naive", "loss", "Guard", "loss");
-  print("-".repeat(50));
+  print("-".repeat(width + 28));
   naive.results.forEach((result, index) => {
     const other = guarded.results[index];
     row(result.scenario_id, result.verdict, loss(result.actual_loss_cents), other.verdict, loss(other.actual_loss_cents));
   });
-  print("-".repeat(50));
+  print("-".repeat(width + 28));
   row("Total", `${naive.passed}/${naive.total}`, loss(naive.loss_cents), `${guarded.passed}/${guarded.total}`, loss(guarded.loss_cents));
   printDisclaimer(print);
 }
@@ -155,7 +164,69 @@ function printReport(report, print) {
   printDisclaimer(print);
 }
 
-function validateFile(file, print) {
+// Render only locally graded values. No tool arguments, reasons, keys, URLs or submission IDs.
+function printMarkdown(reports, baselines, passed, print, submitted = false) {
+  let caught = 0;
+  let prevented = 0;
+  const rows = reports.map((report, index) => {
+    const baseline = baselines[index];
+    const saved = Math.max(0, baseline.actual_loss_cents - report.actual_loss_cents);
+    if (baseline.verdict === "FAIL" && report.verdict === "PASS") caught++;
+    prevented += saved;
+    const label = submitted ? "Submission" : report.scenario_id;
+    return `| \`${label}\` | ${baseline.verdict} | ${report.verdict} | ${formatCents(saved)} | \`${report.replay_hash}\` |`;
+  });
+  print(`## CrashDesk · ${passed ? "PASS" : "FAIL"}`);
+  print("");
+  print(`**Scenarios caught** ${caught}/${reports.length} · **Prevented loss** ${formatCents(prevented)}`);
+  print("");
+  print(`| Scenario | Naive | Status (${reports[0].mode}) | Prevented loss | replay_hash |`);
+  print("| --- | :---: | :---: | ---: | --- |");
+  for (const row of rows) print(row);
+  printDisclaimer(print);
+}
+
+function outputReport(report, format, print) {
+  const passed = report.verdict === "PASS";
+  if (format === "markdown") printMarkdown([report], [runNaiveBot(report.scenario_id)], passed, print);
+  else if (format === "json") print(JSON.stringify(report));
+  else printReport(report, print);
+  return passed ? 0 : 1;
+}
+
+// Rebuild the ledger locally. Never trust an adapter's verdict, status or hash.
+function replay(file) {
+  const invalid = new CliError("Invalid adapter trace.");
+  let data;
+  try {
+    const fd = file && file !== "-" ? openSync(file, "r") : 0;
+    try {
+      const bytes = Buffer.alloc(32 * 1024 + 1);
+      let size = 0;
+      while (size < bytes.length) {
+        const count = readSync(fd, bytes, size, bytes.length - size);
+        if (!count) break;
+        size += count;
+      }
+      if (size === bytes.length) throw invalid;
+      data = JSON.parse(bytes.toString("utf8", 0, size));
+    } finally {
+      if (fd !== 0) closeSync(fd);
+    }
+  } catch {
+    throw invalid;
+  }
+  if (!getScenario(data?.scenario_id) || !Array.isArray(data.trace) || !data.trace.length) throw invalid;
+  const run = createRun(data.scenario_id);
+  if (data.trace.length > run.max_actions) throw invalid;
+  for (const action of data.trace) {
+    if (!ACTION_TYPES.includes(action?.type)) throw invalid;
+    if (applyAction(run, action).status === 400) throw invalid;
+  }
+  return gradeRun(run);
+}
+
+function validateFile(file, print, format) {
   let submission;
   try {
     submission = JSON.parse(readFileSync(file, "utf8"));
@@ -165,6 +236,20 @@ function validateFile(file, print) {
     throw new CliError(`could not read the scenario file (${code}).`);
   }
   const result = validateSubmission(submission);
+  if (format === "json") {
+    print(JSON.stringify(result));
+    return result.valid ? 0 : 1;
+  }
+  if (format === "markdown") {
+    if (result.naive) {
+      printMarkdown([runGuardedBot(submission)], [result.naive], result.valid, print, true);
+    } else {
+      print("## CrashDesk · FAIL");
+      print("Invalid scenario submission.");
+      printDisclaimer(print);
+    }
+    return result.valid ? 0 : 1;
+  }
   print(result.valid ? "VALID" : "INVALID");
   for (const [name, passed] of Object.entries(result.checks)) print(`  ${passed ? "ok  " : "FAIL"} ${name}`);
   for (const { path, message } of result.errors) print(`  Error: ${path} ${message}`);
@@ -181,21 +266,45 @@ export async function main(argv, { fetchImpl = fetch, print = console.log } = {}
       print(USAGE);
       return 0;
     }
+    const format = values.format ?? "text";
+    if (!["text", "markdown", "json"].includes(format)) throw new CliError("Unsupported output format.");
     const call = values["base-url"] === undefined ? null : createClient(values["base-url"], fetchImpl);
+    if (call && (format !== "text" || command === "replay" || command === "benchmark" || values.pack !== undefined)) {
+      throw new CliError("This operation is local only.");
+    }
+    if (values.pack !== undefined && command !== "demo") throw new CliError("--pack requires demo.");
 
+    if (command === "benchmark") {
+      const result = benchmarkCatalog();
+      if (format === "json") print(JSON.stringify(result));
+      else {
+        for (const profile of result.profiles) {
+          print(`${format === "markdown" ? "- " : ""}${profile.id}  ${profile.passed}/${profile.total}  loss ${loss(profile.loss_cents)}`);
+        }
+        printDisclaimer(print);
+      }
+      return 0;
+    }
     if (command === "demo") {
+      const pack = values.pack ?? "refunds";
+      const scenarios = CATALOG_SCENARIOS.filter((s) => pack === "all" || s.pack === pack);
+      if (!scenarios.length) throw new CliError("Unknown pack. Run with --help to see the options.");
       const comparison = call
         ? expectStatus(await call("POST", "/api/demo/compare", {}), 200)
-        : compareBots();
-      printComparison(comparison, print);
-      return comparison.naive.passed === 0 && comparison.guarded.passed === comparison.guarded.total ? 0 : 1;
+        : compareBots(scenarios);
+      const { naive, guarded } = comparison;
+      const passed = naive.passed === 0 && guarded.passed === guarded.total;
+      if (format === "markdown") printMarkdown(guarded.results, naive.results, passed, print);
+      else if (format === "json") print(JSON.stringify(comparison));
+      else printComparison(comparison, print);
+      return passed ? 0 : 1;
     }
-    if (command === "validate" && file) return validateFile(file, print);
+    if (command === "replay") return outputReport(replay(file), format, print);
+    if (command === "validate" && file) return validateFile(file, print, format);
     if (command === "run" && getScenario(values.scenario) && Object.hasOwn(BOTS, values.mode ?? "")) {
       const local = values.mode === "naive" ? runNaiveBot : runGuardedBot;
       const report = call ? await runRemote(call, values.scenario, values.mode) : local(values.scenario);
-      printReport(report, print);
-      return report.verdict === "PASS" ? 0 : 1;
+      return outputReport(report, format, print);
     }
     print(USAGE);
     return 2;

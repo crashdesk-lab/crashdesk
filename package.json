@@ -8,7 +8,7 @@
   "bin": { "crashdesk": "cli/crashdesk.mjs" },
   "engines": { "node": ">=18.3" },
   "scripts": {
-    "test": "node --test tests/test_all.mjs",
+    "test": "node tests/test_all.mjs && node tests/adapters.test.mjs",
     "demo": "node cli/crashdesk.mjs demo",
     "deploy": "npx wrangler deploy"
   }
